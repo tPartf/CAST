@@ -1,37 +1,44 @@
-# CAST
+<h1 align="center">CAST</h1>
 
-**Beyond Adapter Expansion: Packing Multiple Tasks into Spare LoRA Capacity**
+<p align="center">
+  <strong>Beyond Adapter Expansion: Packing Multiple Tasks into Spare LoRA Capacity</strong><br>
+  Shuangjie Fan, Chengxiang Huang, Zhiyuan Zhao, Piotr Koniusz, Junyu Gao, Di Hu<br>
+  <strong>EMNLP 2026</strong>
+</p>
 
-Shuangjie Fan, Chengxiang Huang, Zhiyuan Zhao, Piotr Koniusz, Junyu Gao and Di Hu
+<p align="center">
+  <a href="https://aclanthology.org/2026.emnlp-main.1570/">Paper</a> ·
+  <a href="https://aclanthology.org/2026.emnlp-main.1570.pdf">PDF</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="docs/experiments.md">Experiments</a> ·
+  <a href="#citation">Citation</a>
+</p>
 
-[EMNLP 2026](https://aclanthology.org/2026.emnlp-main.1570/) · [PDF](https://aclanthology.org/2026.emnlp-main.1570.pdf)
+**Continual Adaptation via Subspace Trimming (CAST)** trains a sequence of tasks in one fixed-size LoRA adapter. For each new task, CAST probes unused LoRA-B entries and finds a knee in the sorted update magnitudes to decide how many entries to allocate. Earlier tasks keep their learned weights. At inference, a semantic router selects a mixture of task masks from the input alone.
 
-This repository implements Continual Adaptation via Subspace Trimming from the paper. It contains a fresh PyTorch implementation, data preparation, six task orders, evaluation, and capacity diagnostics. The experiments below distinguish small integration checks from the full multi-seed study.
+[![The three stages of CAST. A warm-up probe identifies free LoRA-B entries, semantic routing combines task masks, and training updates only the newly allocated entries.](assets/cast-framework.png)](https://aclanthology.org/2026.emnlp-main.1570.pdf#page=3)
 
-## How CAST works
+*Figure 2 from the [paper](https://aclanthology.org/2026.emnlp-main.1570.pdf#page=3). The allocation matrix records which task owns each LoRA-B entry.*
 
-1. **Probe free entries.** Each projection has a frozen random A, a shared B and one byte of ownership information per B entry. Task zero denotes free space. Probe only these entries, measure absolute displacement and restore B.
-2. **Allocate by the knee.** Sort free-entry scores globally, normalize the curve and find the point farthest from the diagonal chord. Assign scores at or above that cutoff to the new task.
-3. **Train and route.** Initialize a task vector from frozen prompt representations. Optimize the new vector and the assigned B entries. A fresh optimizer at each task prevents old momentum from moving frozen entries. At inference, cosine scores over learned vectors determine a different mixture of subspaces for each input. No task ID enters the router.
+## Quick start
 
-The adapter has fixed dimensions. Task vectors and evaluation records grow with the sequence.
+### 1. Install
 
-## Installation
-
-Use Python 3.11 and a PyTorch build appropriate for your accelerator. Run commands at the repository root.
+Use Python 3.11 and a PyTorch build compatible with your GPU.
 
 ```bash
+git clone https://github.com/tPartf/CAST.git
+cd CAST
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
-python -m unittest discover -s tests -v
 ```
 
-Tests instantiate small Llama and Qwen3 models locally and require no downloads. The tested environment uses Python 3.11, PyTorch 2.10 and Transformers 5.12.1. The 8B runs require pretrained weights. Obtain access to [Llama 3.1](https://huggingface.co/meta-llama/Llama-3.1-8B) and authenticate with Hugging Face before using that backbone. A local Hugging Face model directory also works with `--model`.
+To check the installation on CPU without downloading model weights or datasets, run `python -m unittest discover -s tests -v`.
 
-## Prepare the benchmark
+### 2. Prepare the data
 
-Use the data from [O-LoRA](https://github.com/cmnfriend/O-LoRA/tree/07117e1fc4a5f5ad9308a815a42cee8f46502dc8/CL_Benchmark). Only the benchmark directory is checked out.
+Download the [CL Benchmark](https://github.com/cmnfriend/O-LoRA/tree/07117e1fc4a5f5ad9308a815a42cee8f46502dc8/CL_Benchmark) files and create separate training, validation and test splits.
 
 ```bash
 git clone --filter=blob:none --no-checkout https://github.com/cmnfriend/O-LoRA.git data/source
@@ -39,74 +46,31 @@ git -C data/source checkout 07117e1fc4a5f5ad9308a815a42cee8f46502dc8 -- CL_Bench
 python -m cast.prepare data/source/CL_Benchmark data/benchmark
 ```
 
-The upstream development and test files have identical contents for all 15 tasks at this revision. The preparation command keeps the test files for evaluation, removes duplicates and test inputs from the training pool, then makes stratified development splits. It targets up to 500 examples per class while aiming to leave 1,000 training examples. Small tasks such as CB and COPA use about 10% for validation. The split seed defaults to 42 and stays fixed across training seeds. The loader skips missing labels, including 131 MNLI test records. Each run records the actual counts.
+### 3. Train a shared adapter
 
-## Run experiments
-
-A short four-task check with reduced training and evaluation budgets runs as follows.
+This short run uses [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) on a GPU with BF16 support. It trains on **DBpedia → Amazon → Yahoo → AG News** and evaluates all tasks seen so far after each stage.
 
 ```bash
-python -m cast.run --model Qwen/Qwen3-8B --data data/benchmark \
-  --order 1 --chat --dtype bfloat16 --train-size 128 --dev-size 16 --test-size 32 \
-  --batch 4 --accum 1 --steps 12 --eval-every 6 --warmup 2 --length 256 \
-  --output outputs/check
+python -m cast.run --model Qwen/Qwen3-8B --chat --dtype bfloat16 \
+  --data data/benchmark --order 1 --output outputs/check \
+  --train-size 128 --dev-size 16 --test-size 32 --length 256 \
+  --batch 4 --accum 1 --steps 12 --warmup 2 --eval-every 6
 ```
 
-Use a fresh output directory for each run. For Order 4 with the standard training settings, run
+Each run needs a new output directory. The example writes the shared adapter to `outputs/check/adapter.pt` and the evaluation history to `outputs/check/results.json`.
+
+## Inference
+
+Give the model a prompt and the allowed labels. CAST returns the generated answer and routing weights without a task ID.
 
 ```bash
-python -m cast.run --model Qwen/Qwen3-8B --chat --order 4 --seed 42 \
-  --data data/benchmark --output outputs/order4
-python -m cast.run --evaluate outputs/order4/adapter.pt \
-  --data data/benchmark --output outputs/order4-reloaded
-python -m cast.predict outputs/order4/adapter.pt \
-  'Identify the sentiment. Options: Good, Bad. Input: A beautifully paced film.'
+python -m cast.predict outputs/check/adapter.pt \
+  'Which topic best describes this text? Options: World, Sports, Business, Science or Technology. Input: The team won the championship in overtime.'
 ```
 
-The checkpoint contains A, B, ownership, task vectors, run settings and accuracy history. It excludes the backbone and optimizer. Re-evaluation requires the same model and data. For a lower memory budget, reduce `--batch` and increase `--accum` proportionally. For CPU checks, use `--device cpu --dtype float32` and a small model.
+## Experiments
 
-`--chat` uses the tokenizer's template, disables thinking on Qwen3 and requests a label-only response. Omit it for plain completion prompts and base models without a chat template. The grid script enables it for Qwen3. The prediction command returns generated text and router weights.
-
-### Six orders and three seeds
-
-`scripts/grid.sh` launches one run per index. Indices 0–17 use Qwen3-8B and 18–35 use Llama-3.1-8B. Within each block, consecutive triples cover seeds 42, 43 and 44 for Orders 1 through 6. Orders 1–3 contain four tasks each and Orders 4–6 contain fifteen. See [the exact sequences](cast/data.py).
-
-```bash
-bash scripts/grid.sh 0 data/benchmark outputs/grid
-# After completing the desired indices
-python -m cast.summary outputs/grid/*/order-*/seed-*/results.json > outputs/summary.json
-```
-
-Each stage in `results.json` includes accuracy by task, average accuracy (AA), relative average forgetting (AF), router counts, allocation size, remaining capacity, effective rank and CUDA peak training allocation where available. Accuracies and forgetting are percentages. AF excludes tasks with zero historical peak and is null when undefined. Negative values represent improvement. The summary groups identical settings by order and reports sample standard deviations when multiple seeds are present.
-
-### Diagnostics
-
-- **Figure 1** — Train a fresh dense B, freeze it and sweep the top fractions of absolute B magnitudes. Repeat with `dbpedia`, `multirc`, `imdb` and `sst2`.
-- **Rank and routing** — Change `--rank` to 8, 16 or 32, vary `--temperature`, or use `--argmax` for hard routing during evaluation.
-- **Equations 19–20** — Compute the effective rank from two thin QR factorizations and a small SVD. This avoids forming dense weight updates.
-
-```bash
-python -m cast.retention --model meta-llama/Llama-3.1-8B --task dbpedia \
-  --data data/benchmark --output outputs/retention-dbpedia
-```
-
-## Reproduction choices and limits
-
-The paper leaves some implementation details open. The following choices make the experiments repeatable.
-
-| Setting | Implementation |
-| --- | --- |
-| Adapter | Rank 32, frozen Kaiming-uniform A, zero B, unit scale, query and value projections by default |
-| Probe | One SGD pass on 50% of sampled training examples, learning rate 0.0001, global knee including ties |
-| Router | Mean final hidden state over prompt tokens, 32 examples for initialization, cosine temperature 0.01, cross-entropy weight 1 |
-| Training mask | Soft mixture in the forward pass following §4.3, hard gradient mask from Eq. 15. Use `--hard-train` for a hard forward mask as in §4.4 |
-| Training | AdamW, B learning rate 0.0001, vector learning rate 0.01, epsilon 0.0001, zero weight decay, gradient norm cap 1 |
-| Schedule | Up to 300 updates, 30 linear warmup steps then linear decay. Check development loss every 10 updates with patience 50 |
-| Sampling | Up to 1,000 training examples per task, batch 8, accumulation 8, maximum 512 tokens |
-| Evaluation | Reconstructed instructions with label options, greedy generation, exact label match ignoring outer whitespace and case |
-| Runtime | Single device, FP16 backbone by default, FP32 adapters and PyTorch loss scaling. The paper used four V100s with DeepSpeed ZeRO-2 |
-
-The full tables and external continual-learning baselines have not been independently replicated here. Tiny-model checks test execution and isolation. Short training runs cannot establish the reported multi-seed accuracy or capacity.
+The [experiment guide](docs/experiments.md) covers both backbones, all six task orders, checkpoint evaluation and multi-seed runs. It also explains how to reproduce the LoRA-B retention study and vary the rank and routing temperature.
 
 ## Citation
 
